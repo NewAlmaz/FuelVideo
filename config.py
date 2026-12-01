@@ -113,6 +113,14 @@ processed_dir=inbox\processed
 failed_dir=inbox\failed
 ; Куда складывать отчёты и summary.txt (подкаталог на каждый файл).
 results_dir=inbox\results
+; true  — каждый входящий xlsx получает свой подкаталог в output_root
+;         (output_root\<имя_файла>_<штамп>\); false — видео складываются
+;         прямо в output_root, как раньше.
+per_file_output=true
+; true  — если рядом с xlsx лежит pdf с тем же basename, скопировать его
+;         в результирующую папку и переместить исходный pdf в processed/failed;
+;         false — pdf не трогать.
+attach_pdf=true
 
 [tray]
 ; Запускать приложение свёрнутым в трей.
@@ -207,6 +215,11 @@ class InboxConfig:
     processed_dir: Path
     failed_dir: Path
     results_dir: Path
+    #: Каждый входящий файл — в свой подкаталог ``output_root``
+    #: (``<basename>_<штамп>``), а не в общий корень.
+    per_file_output: bool = True
+    #: Рядом с xlsx искать одноимённый pdf и прикладывать его к результату.
+    attach_pdf: bool = True
 
 
 @dataclass
@@ -608,13 +621,18 @@ def _load_inbox(
         _get(parser, "inbox", "results_dir", source),
         f"В файле {source} параметр [inbox].results_dir",
     )
+    per_file_output = _get_bool(parser, "inbox", "per_file_output", source)
+    attach_pdf = _get_bool(parser, "inbox", "attach_pdf", source)
 
     LOGGER.info(
-        "inbox: enabled=%s, каталог %s, опрос %s с, стабильность %s с",
+        "inbox: enabled=%s, каталог %s, опрос %s с, стабильность %s с, "
+        "per_file_output=%s, attach_pdf=%s",
         enabled,
         inbox_path,
         poll_sec,
         stable_sec,
+        per_file_output,
+        attach_pdf,
     )
     return InboxConfig(
         enabled=enabled,
@@ -624,6 +642,8 @@ def _load_inbox(
         processed_dir=processed_dir,
         failed_dir=failed_dir,
         results_dir=results_dir,
+        per_file_output=per_file_output,
+        attach_pdf=attach_pdf,
     )
 
 

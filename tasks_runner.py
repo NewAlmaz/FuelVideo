@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, List, Optional
 
@@ -76,6 +76,7 @@ def run_tasks(
     on_log: Optional[Callable[[str], None]] = None,
     on_row: Optional[Callable[[RowResult], None]] = None,
     on_progress: Optional[Callable[[int, int], None]] = None,
+    output_root_override: Optional[Path] = None,
 ) -> RunSummary:
     """Выполнить полный цикл «Сканировать»/«Копировать» по файлу xlsx.
 
@@ -87,6 +88,9 @@ def run_tasks(
     :param on_log: колбэк для человекочитаемых сообщений лога
     :param on_row: колбэк после каждой строки (получает :class:`RowResult`)
     :param on_progress: колбэк ``(обработано, всего)`` по строкам
+    :param output_root_override: необязательный каталог результата; если задан,
+        используется вместо вычисленного ``azs.output_root`` (inbox-режим).
+        ``None`` — поведение по умолчанию не меняется.
     :return: :class:`RunSummary` с итогами и путями отчётов
     """
     summary = RunSummary(scan_only=scan_only)
@@ -103,6 +107,11 @@ def run_tasks(
         summary.status = STATUS_ERROR
         summary.error_message = message
         return summary
+
+    # Подмена каталога результата (inbox: подкаталог на каждый входящий файл).
+    # Логика вычисления output_root по умолчанию не меняется — только итог.
+    if output_root_override is not None:
+        azs = replace(azs, output_root=Path(output_root_override))
 
     try:
         rows = read_rows(Path(xlsx_path))

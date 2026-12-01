@@ -130,6 +130,7 @@ def run_manual(
     on_record: Optional[Callable[[CopyRecord, str], None]] = None,
     on_row_status: Optional[Callable[[int, str], None]] = None,
     on_progress: Optional[Callable[[int, int], None]] = None,
+    output_root_override: Optional[Path] = None,
 ) -> RunSummary:
     """Выполнить поиск/копирование по готовому списку ручных строк.
 
@@ -142,6 +143,9 @@ def run_manual(
     :param on_record: колбэк ``(record, mtime_text)`` после каждой записи
     :param on_row_status: колбэк ``(номер_строки, текст_статуса)``
     :param on_progress: колбэк ``(обработано_ячеек, всего_ячеек)``
+    :param output_root_override: необязательный каталог результата; если задан,
+        используется вместо вычисленного ``azs.output_root`` (inbox-режим).
+        ``None`` — поведение по умолчанию не меняется.
     :return: :class:`RunSummary` с итогами и путём к отчёту
     """
 
@@ -159,6 +163,11 @@ def run_manual(
         summary.status = RUN_STATUS_ERROR
         summary.error_message = message
         return summary
+
+    # Подмена каталога результата (inbox: подкаталог на каждый входящий файл).
+    # Логика вычисления output_root по умолчанию не меняется — только итог.
+    if output_root_override is not None:
+        azs = replace(azs, output_root=Path(output_root_override))
 
     rows = list(rows)
     summary.total_rows = len(rows)

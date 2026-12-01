@@ -88,6 +88,26 @@ EXCEL_TEMP_PREFIX = "~$"
 #: Сигнатура фабрики runner'ов: ``(xlsx_path, config, azs_number, on_log=...)``.
 RunnerFactory = Callable[..., RunSummary]
 
+#: Запрещённые в именах Windows-файлов символы (заменяются на «_»).
+INVALID_NAME_CHARS = '\\/:*?"<>|'
+
+
+def sanitize_name(name: str) -> str:
+    """Привести имя к безопасному виду для Windows-каталога.
+
+    Запрещённые символы ``\\ / : * ? " < > |`` и управляющие символы
+    заменяются на «_»; отбрасываются ведущие/замыкающие пробелы и точки
+    (Windows не допускает точку в конце имени). Пустой результат -> ``file``.
+    """
+    cleaned = []
+    for char in str(name):
+        if char in INVALID_NAME_CHARS or ord(char) < 32:
+            cleaned.append("_")
+        else:
+            cleaned.append(char)
+    text = "".join(cleaned).strip(" .")
+    return text or "file"
+
 
 # --------------------------------------------------------------------------- #
 # Срок действия
@@ -179,7 +199,7 @@ def _bool_setting(text: str, default: bool) -> bool:
 
 @dataclass(frozen=True)
 class InboxSettings:
-    """Параметры наблюдателя: каталоги, тайминги и флаг включения."""
+    """Параметры наблюдателя: каталоги, тайминги и флаги режима."""
 
     inbox_path: Path
     processed_dir: Path
@@ -188,6 +208,10 @@ class InboxSettings:
     poll_sec: float = DEFAULT_POLL_SEC
     stable_sec: float = DEFAULT_STABLE_SEC
     enabled: bool = True
+    #: Каждый входящий файл — в свой подкаталог ``output_root``.
+    per_file_output: bool = True
+    #: Рядом с xlsx искать одноимённый pdf и прикладывать его к результату.
+    attach_pdf: bool = True
 
     @classmethod
     def from_config(
@@ -242,6 +266,8 @@ class InboxSettings:
                 raw("stable_sec", "inbox_stable_sec"), DEFAULT_STABLE_SEC
             ),
             enabled=_bool_setting(raw("enabled"), True),
+            per_file_output=_bool_setting(raw("per_file_output"), True),
+            attach_pdf=_bool_setting(raw("attach_pdf"), True),
         )
 
 
@@ -355,6 +381,16 @@ class InboxWatcher:
                     f"inbox: наблюдатель не запущен — в azs.ini нет секции "
                     f"[AZS_{self._azs_number}]"
                 )
+                return False
+
+            # Без output_root писать результаты некуда — не запускаемся.
+            output_root = getattr(azs, "output_root", None)
+            if output_root is None or str(output_root).strip() in ("", "."):
+                self._log(
+                    f"inbox: у АЗС {azs.number} не задан output_root — "
+                    "наблюдение не запущено"
+                )
+                self._emit_status("наблюдение не запущено: нет output_root")
                 return False
 
             inbox_dir = self._settings.inbox_path
@@ -601,14 +637,25 @@ class InboxWatcher:
         self._log(f"inbox: обработка {name} начата")
         self._emit_status(f"{name}: обработка…")
 
+        # Подкаталог результата на каждый входящий файл (inbox-режим).
+        output_root_override: Optional[Path] = None
+        if self._settings.per_file_output:
+            override_dir = self._make_per_file_output(path.stem, stamp)
+            if override_dir is not None:
+                output_root_override = override_dir
+                self._log(f"inbox: вывод для {name} -> {override_dir}")
+
         runner = self._tasks_runner if label == "tasks" else self._manual_runner
         summary: Optional[RunSummary] = None
         try:
+            run_kwargs: Dict[str, object] = {"on_log": self._forward_log}
+            if output_root_override is not None:
+                run_kwargs["output_root_override"] = output_root_override
             summary = runner(
                 path,
                 self.config,
                 self._azs_number,
-                on_log=self._forward_log,
+                **run_kwargs,
             )
         except Exception as exc:
             LOGGER.exception("inbox: ошибка обработки %s: %s", name, exc)
@@ -642,6 +689,10 @@ class InboxWatcher:
         if error_message:
             self._log(f"inbox: {name}: {error_message}")
 
+        # Вспомогательный pdf с тем же basename — только после успеха runner'а.
+        if success and self._settings.attach_pdf:
+            self._attach_pdf(path, output_root_override, stamp, success)
+
         results_dir = self._settings.results_dir / f"{path.stem}_{stamp}"
         reports = self._collect_reports(summary, results_dir)
         moved = self._move_to(
@@ -653,6 +704,11 @@ class InboxWatcher:
                 f"({moved.name})"
             )
 
+        actual_output_root = (
+            output_root_override
+            if output_root_override is not None
+            else self._computed_output_root()
+        )
         self._write_summary(
             results_dir=results_dir,
             file_name=name,
@@ -671,6 +727,7 @@ class InboxWatcher:
             error_message=error_message,
             reports=reports,
             moved_to=moved,
+            output_root=actual_output_root,
         )
 
         if success:
@@ -683,6 +740,124 @@ class InboxWatcher:
     # ------------------------------------------------------------------ #
     # Размещение результатов
     # ------------------------------------------------------------------ #
+    def _computed_output_root(self) -> Optional[Path]:
+        """Каталог результата по умолчанию (``azs.output_root``), если известен."""
+        if self._azs_number is None:
+            return None
+        azs = self.config.find_azs(self._azs_number)
+        return None if azs is None else Path(azs.output_root)
+
+    def _make_per_file_output(self, stem: str, stamp: str) -> Optional[Path]:
+        """Создать подкаталог результата для одного входящего файла.
+
+        Имя: ``<санитизированный_basename>_<штамп>`` в ``output_root`` АЗС.
+        Если такой каталог уже существует — добавляется суффикс ``_2``,
+        ``_3`` и т.д. (существующие данные не перезаписываются).
+        """
+        base = self._computed_output_root()
+        if base is None:
+            self._log(
+                "inbox: не удалось определить output_root АЗС — "
+                "использую вывод по умолчанию"
+            )
+            return None
+        safe = sanitize_name(stem)
+        candidate = base / f"{safe}_{stamp}"
+        counter = 1
+        while candidate.exists():
+            counter += 1
+            candidate = base / f"{safe}_{stamp}_{counter}"
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            LOGGER.exception(
+                "inbox: не удалось создать каталог результата %s: %s", candidate, exc
+            )
+            self._log(
+                f"inbox: не удалось создать каталог результата {candidate}: {exc}"
+            )
+            return None
+        return candidate
+
+    def _find_companion_pdf(self, xlsx_path: Path) -> Optional[Path]:
+        """Найти рядом с xlsx pdf с тем же basename.
+
+        Расширение сравнивается без учёта регистра (``.pdf``/``.PDF``), а
+        basename — с учётом регистра, как есть.
+        """
+        source = Path(xlsx_path)
+        folder = source.parent
+        stem = source.stem
+        try:
+            entries = list(folder.iterdir())
+        except OSError as exc:
+            LOGGER.warning(
+                "inbox: не удалось прочитать каталог %s для поиска pdf: %s",
+                folder,
+                exc,
+            )
+            return None
+        for entry in entries:
+            try:
+                if not entry.is_file():
+                    continue
+            except OSError:
+                continue
+            if entry.stem == stem and entry.suffix.lower() == ".pdf":
+                return entry
+        return None
+
+    def _attach_pdf(
+        self,
+        xlsx_path: Path,
+        output_root_override: Optional[Path],
+        stamp: str,
+        success: bool,
+    ) -> None:
+        """Скопировать одноимённый pdf в папку результата и убрать из inbox.
+
+        Ошибки копирования/перемещения только пишутся в лог — обработка xlsx
+        к этому моменту уже завершена. Если pdf не найден — ничего не делаем.
+        """
+        pdf = self._find_companion_pdf(xlsx_path)
+        if pdf is None:
+            return
+        if output_root_override is None:
+            if not self._settings.per_file_output:
+                self._log(f"inbox: pdf {pdf.name} не скопирован (per_file_output=false)")
+            else:
+                self._log(
+                    f"inbox: pdf {pdf.name} не скопирован (каталог результата не создан)"
+                )
+            return
+        target = Path(output_root_override) / pdf.name
+        try:
+            Path(output_root_override).mkdir(parents=True, exist_ok=True)
+            shutil.copy2(pdf, target)
+        except OSError as exc:
+            LOGGER.exception(
+                "inbox: не удалось скопировать pdf %s в %s: %s",
+                pdf,
+                output_root_override,
+                exc,
+            )
+            self._log(
+                f"inbox: pdf {pdf.name} не удалось скопировать в "
+                f"{output_root_override}: {exc}"
+            )
+            return
+        self._log(f"inbox: pdf {pdf.name} скопирован в {target}")
+
+        target_dir = (
+            self._settings.processed_dir if success else self._settings.failed_dir
+        )
+        moved = self._move_to(pdf, target_dir, stamp)
+        if moved is not None:
+            self._log(
+                f"inbox: pdf {pdf.name} перемещён в "
+                f"{'processed' if success else 'failed'} ({moved.name})"
+            )
+
     def _collect_reports(self, summary: RunSummary, results_dir: Path) -> list:
         """Скопировать отчёты runner'а в каталог результатов."""
         paths = []
@@ -758,11 +933,13 @@ class InboxWatcher:
         error_message: str,
         reports: list,
         moved_to: Optional[Path],
+        output_root: Optional[Path] = None,
     ) -> None:
         """Записать ``summary.txt`` (один экран) в каталог результатов."""
         lines = [
             f"Файл:            {file_name}",
             f"Формат:          {label}",
+            f"output_root:     {output_root if output_root is not None else '—'}",
             f"Начало:          {started_at.strftime(DISPLAY_DATETIME_FORMAT)}",
             f"Конец:           {finished_at.strftime(DISPLAY_DATETIME_FORMAT)}",
             f"Всего строк:     {total_rows}",
