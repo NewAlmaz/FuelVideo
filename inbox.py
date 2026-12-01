@@ -54,6 +54,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, Optional, Set
 
+import expiry
 from config import AppConfig
 from manual_runner import run_manual_xlsx
 from manual_xlsx import detect_xlsx_format
@@ -68,7 +69,7 @@ from xlsx_reader import XlsxError
 
 LOGGER = logging.getLogger(__name__)
 
-__all__ = ["InboxSettings", "InboxWatcher"]
+__all__ = ["InboxSettings", "InboxWatcher", "expiry_block_reason"]
 
 #: Суффикс времени, добавляемый к именам файлов и каталогов.
 TIMESTAMP_FORMAT = "%Y%m%d_%H%M%S"
@@ -86,6 +87,26 @@ EXCEL_TEMP_PREFIX = "~$"
 
 #: Сигнатура фабрики runner'ов: ``(xlsx_path, config, azs_number, on_log=...)``.
 RunnerFactory = Callable[..., RunSummary]
+
+
+# --------------------------------------------------------------------------- #
+# Срок действия
+# --------------------------------------------------------------------------- #
+def expiry_block_reason() -> str:
+    """Причина блокировки по сроку действия (пустая строка — можно работать).
+
+    Трей-режим подчиняется тому же предохранителю, что и кнопки в GUI: после
+    даты окончания контракта (или при откате часов, сделанном уже после неё)
+    наблюдение за ``inbox`` не запускается, а работающее — останавливается.
+    Причина возвращается готовой строкой для лога и статуса.
+    """
+    try:
+        rollback, saved = expiry.check_clock_rollback()
+        if expiry.should_block(rollback, saved):
+            return f"истёк срок действия ({expiry.expiry_text()})"
+    except Exception as exc:  # pragma: no cover - сбой чтения last_seen.dat
+        LOGGER.exception("inbox: ошибка проверки срока действия: %s", exc)
+    return ""
 
 
 # --------------------------------------------------------------------------- #
@@ -317,6 +338,11 @@ class InboxWatcher:
                     "[inbox].enabled=false"
                 )
                 return False
+            blocked = expiry_block_reason()
+            if blocked:
+                self._log(f"inbox: наблюдатель не запущен — {blocked}")
+                self._emit_status("наблюдение заблокировано: срок действия")
+                return False
             if self._azs_number is None:
                 self._log(
                     "inbox: наблюдатель не запущен — текущая АЗС не задана "
@@ -398,6 +424,20 @@ class InboxWatcher:
         self._log("inbox: наблюдение остановлено")
         self._emit_status("наблюдение остановлено")
 
+    def _request_stop(self) -> None:
+        """Остановить потоки изнутри наблюдателя (например, при окончании срока).
+
+        Новые файлы не начинаются, текущий дорабатывается; повторный ``start()``
+        после этого невозможен (``stop_event`` установлен).
+        """
+        with self._lock:
+            self._started = False
+        self._stop_event.set()
+        try:
+            self._queue.put_nowait(None)  # разбудить воркер
+        except queue.Full:  # pragma: no cover - очередь не ограничена
+            pass
+
     def __enter__(self) -> "InboxWatcher":
         self.start()
         return self
@@ -411,6 +451,14 @@ class InboxWatcher:
     def _poll_loop(self) -> None:
         """Сканировать каталог раз в ``poll_sec`` секунд до остановки."""
         while not self._stop_event.is_set():
+            # Срок действия проверяем каждый тик: если он истёк во время
+            # работы — наблюдение останавливается (текущий файл дорабатывается).
+            blocked = expiry_block_reason()
+            if blocked:
+                self._log(f"inbox: наблюдение остановлено — {blocked}")
+                self._emit_status("наблюдение остановлено: срок действия")
+                self._request_stop()
+                break
             try:
                 self._scan_once()
             except Exception as exc:  # защита от падения потока опроса
@@ -506,19 +554,23 @@ class InboxWatcher:
                 item = self._queue.get(timeout=0.5)
             except queue.Empty:
                 continue
+            key = None if item is None else str(item).lower()
             try:
                 if item is None:
                     break
                 if self._stop_event.is_set():
                     # Остановка запрошена — новые файлы не начинаем.
-                    self._queued.discard(str(item).lower())
                     continue
-                self._queued.discard(str(item).lower())
+                # Ключ остаётся в _queued до конца обработки: иначе поток
+                # опроса успеет поставить тот же файл в очередь второй раз
+                # (файл ещё лежит в inbox, пока его обрабатывают).
                 self._process(item)
             except Exception as exc:  # защита от падения воркера
                 LOGGER.exception("inbox: непредвиденная ошибка обработки: %s", exc)
                 self._emit_status(f"ошибка обработки: {exc}")
             finally:
+                if key is not None:
+                    self._queued.discard(key)
                 self._queue.task_done()
         LOGGER.info("inbox: воркер завершён")
 

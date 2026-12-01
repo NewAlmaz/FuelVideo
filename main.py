@@ -568,6 +568,15 @@ def run_gui(
         clock_rollback,
         saved_date,
     )
+    # Трей-режим подчиняется тому же предохранителю, что и кнопки в окне:
+    # при истёкшем сроке наблюдение за inbox не запускается (см. inbox.py).
+    if expiry.should_block(clock_rollback, saved_date):
+        LOGGER.warning(
+            "expiry: срок действия %s истёк — копирование и наблюдение за inbox "
+            "заблокированы",
+            expiry.expiry_text(),
+        )
+        gui.log_startup("startup: expiry blocked, inbox watcher will not start")
     log_path = gui._startup_debug_path()
     gui.log_startup(
         f"startup: app launch, current_azs={config.general.current_azs!r}, "
@@ -598,33 +607,52 @@ def run_gui(
     # Наблюдатель создаётся только при [inbox].enabled=true и работает и в
     # обычном режиме, и в отладочном --no-tray (без значка в трее).
     inbox_enabled = bool(getattr(inbox_cfg, "enabled", False))
-    watcher = None
-    if inbox_enabled:
+
+    def build_watcher() -> Optional[object]:
+        """Создать новый наблюдатель за inbox (``None`` — выключен или ошибка)."""
+        if not inbox_enabled:
+            return None
         try:
             import inbox as inbox_module
 
-            watcher = inbox_module.InboxWatcher(
+            return inbox_module.InboxWatcher(
                 config=config,
                 azs_number=azs_number,
                 on_status=lambda text: _post_to_gui(root, app.status_var.set, text),
             )
         except Exception as exc:
             LOGGER.exception("Не удалось создать наблюдатель за inbox: %s", exc)
-            watcher = None
+            return None
+
+    watcher = build_watcher()
 
     def toggle_watch() -> bool:
-        """Включить/выключить наблюдение за inbox (пункт меню трея)."""
-        if watcher is None:
+        """Включить/выключить наблюдение за inbox (пункт меню трея).
+
+        После ``stop()`` экземпляр не переиспользуется (``stop_event`` остаётся
+        установленным), поэтому при включении создаётся новый наблюдатель, и
+        трей с окном начинают ссылаться именно на него.
+        """
+        nonlocal watcher
+        if not inbox_enabled:
             return False
         try:
-            if watcher.running:
+            if watcher is not None and watcher.running:
                 watcher.stop(timeout=5.0)
                 return False
-            return bool(watcher.start())
+            watcher = build_watcher()
+            if watcher is None:
+                return False
+            if not bool(watcher.start()):
+                return False
+            if tray_app is not None:
+                tray_app.set_watcher(watcher)
+            app.attach_tray(tray_app, watcher)
+            return True
         except Exception as exc:
             LOGGER.exception("Не удалось переключить наблюдение за inbox: %s", exc)
             try:
-                return bool(watcher.running)
+                return bool(watcher.running) if watcher is not None else False
             except Exception:
                 return False
 

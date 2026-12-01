@@ -177,6 +177,12 @@ class TrayApp:
         self._watching = bool(enabled)
         self.refresh()
 
+    def set_watcher(self, watcher: Optional[object]) -> None:
+        """Заменить наблюдатель за inbox (возобновление создаёт новый экземпляр)."""
+        self._watcher = watcher
+        self._watching = bool(getattr(watcher, "running", False))
+        self.refresh()
+
     # ------------------------------------------------------------------ #
     # Состояние
     # ------------------------------------------------------------------ #
