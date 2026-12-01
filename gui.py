@@ -467,6 +467,10 @@ class ExporterApp(ttk.Frame):
         self.config_data = config
         self.azs = azs
         self.ui_queue = ui_queue
+        # Секция [tray] (см. tray.py) и подключённые сервисы.
+        self.tray_config = getattr(config, "tray", None)
+        self.tray: Optional[object] = None
+        self.watcher: Optional[object] = None
 
         self.rows: List[RowData] = []
         self.results: List[RowResult] = []
@@ -1664,8 +1668,55 @@ class ExporterApp(ttk.Frame):
         except OSError as exc:
             messagebox.showerror("Ошибка", f"Не удалось открыть {path}: {exc}", parent=self)
 
-    def _on_close(self) -> None:
-        """Закрытие окна с проверкой активной задачи."""
+    # ------------------------------------------------------------------ #
+    # Трей и завершение работы
+    # ------------------------------------------------------------------ #
+    def attach_tray(self, tray: Optional[object], watcher: Optional[object] = None) -> None:
+        """Подключить значок в трее и наблюдатель за inbox (см. tray.py).
+
+        ``tray`` может быть ``None`` (трей выключен или не запустился) — тогда
+        закрытие окна работает как раньше, полным выходом.
+        """
+        self.tray = tray
+        self.watcher = watcher
+
+    def show_window(self) -> None:
+        """Показать главное окно (пункт «Открыть окно» / двойной клик по значку)."""
+        try:
+            self.root.deiconify()
+            self.root.state("normal")
+        except tk.TclError:  # окно уже уничтожено
+            return
+        self.root.lift()
+        try:
+            self.root.focus_force()
+        except tk.TclError:
+            pass
+        LOGGER.info("Окно восстановлено из трея.")
+        log_startup("startup: main window restored from tray")
+
+    def _tray_active(self) -> bool:
+        """Значок реально работает — только тогда окно можно прятать."""
+        tray = self.tray
+        if tray is None:
+            return False
+        try:
+            return bool(getattr(tray, "is_running", False))
+        except Exception:
+            return False
+
+    def _close_to_tray_enabled(self) -> bool:
+        """Включено ли поведение «закрытие окна → в трей» в settings.ini."""
+        return bool(getattr(self.tray_config, "close_to_tray", False))
+
+    def _hide_to_tray(self) -> None:
+        """Спрятать окно, оставив программу работать в трее."""
+        self.root.withdraw()
+        LOGGER.info("Окно свёрнуто в трей, программа продолжает работу.")
+        log_startup("startup: main window hidden to tray")
+
+    def request_quit(self) -> None:
+        """Полный выход (в т.ч. из меню трея) с проверкой активной задачи."""
         if self._is_busy():
             answer = messagebox.askyesno(
                 "Идёт обработка",
@@ -1675,9 +1726,32 @@ class ExporterApp(ttk.Frame):
             if not answer:
                 return
             self._stop_event.set()
+        self._quit_application()
+
+    def _quit_application(self) -> None:
+        """Остановить фоновые сервисы и закрыть окно."""
+        watcher = self.watcher
+        if watcher is not None:
+            try:
+                watcher.stop(timeout=5.0)
+            except Exception as exc:
+                LOGGER.exception("Не удалось остановить наблюдение за inbox: %s", exc)
+        tray = self.tray
+        if tray is not None:
+            try:
+                tray.stop()
+            except Exception as exc:
+                LOGGER.exception("Не удалось остановить значок в трее: %s", exc)
         LOGGER.info("Приложение закрыто пользователем.")
         log_startup("startup: main window closed by user")
         self.root.destroy()
+
+    def _on_close(self) -> None:
+        """Закрытие окна: спрятать в трей (если включено) или выйти."""
+        if self._close_to_tray_enabled() and self._tray_active():
+            self._hide_to_tray()
+            return
+        self.request_quit()
 
 
 # --------------------------------------------------------------------------- #

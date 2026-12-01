@@ -1,9 +1,15 @@
 # Зависимости FuelVideo.
 #
-# Только openpyxl (чтение xlsx) и PyInstaller (сборка exe).
+# openpyxl — чтение xlsx, pystray + Pillow — значок в системном трее,
+# PyInstaller — сборка exe.
 # GUI — стандартный tkinter, ini — configparser, копирование — shutil.
 # Тяжёлые библиотеки (pandas, PyQt, wxPython) намеренно не используются.
 openpyxl>=3.0
+
+# Значок в системном трее (см. tray.py).
+# Pillow нужен для программной генерации иконки (без внешних .ico).
+pystray>=0.19
+Pillow>=10.0
 
 # PyInstaller нужен только для сборки exe.
 # Windows 10/11: Python 3.11/3.12 + свежий PyInstaller.

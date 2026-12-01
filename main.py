@@ -409,6 +409,80 @@ def run_gui(config: AppConfig, ui_queue: "queue.Queue[str]", xlsx_path: Optional
     if xlsx_path is not None:
         app.load_xlsx(xlsx_path)
 
+    # --- Фоновое наблюдение за inbox и значок в трее -------------------- #
+    watcher = None
+    inbox_cfg = getattr(config, "inbox", None)
+    if inbox_cfg is not None:
+        try:
+            import inbox as inbox_module
+
+            watcher = inbox_module.InboxWatcher(
+                config=config,
+                azs_number=azs_number,
+                on_status=lambda text: root.after(0, app.status_var.set, text),
+            )
+        except Exception as exc:
+            LOGGER.exception("Не удалось создать наблюдатель за inbox: %s", exc)
+            watcher = None
+
+    def toggle_watch() -> bool:
+        """Включить/выключить наблюдение за inbox (пункт меню трея)."""
+        if watcher is None:
+            return False
+        try:
+            if watcher.running:
+                watcher.stop(timeout=5.0)
+                return False
+            return bool(watcher.start())
+        except Exception as exc:
+            LOGGER.exception("Не удалось переключить наблюдение за inbox: %s", exc)
+            try:
+                return bool(watcher.running)
+            except Exception:
+                return False
+
+    tray_cfg = getattr(config, "tray", None)
+    tray_app = None
+    if tray_cfg is not None and (
+        bool(getattr(tray_cfg, "start_minimized", False))
+        or bool(getattr(tray_cfg, "close_to_tray", False))
+    ):
+        try:
+            import tray as tray_module
+
+            tray_app = tray_module.TrayApp(
+                open_window=lambda: root.after(0, app.show_window),
+                quit_app=lambda: root.after(0, app.request_quit),
+                toggle_watch=toggle_watch,
+                watcher=watcher,
+                azs_number=azs_number,
+            )
+            tray_app.run_detached()
+        except Exception as exc:
+            LOGGER.exception("Не удалось запустить значок в трее: %s", exc)
+            tray_app = None
+            gui.show_error(
+                root,
+                "Значок в трее",
+                "Не удалось запустить значок в трее.\n\n"
+                f"{exc}\n\n"
+                "Установите зависимости командой: pip install -r requirements.txt",
+            )
+
+    # Наблюдение включаем только в фоновом (трей) режиме и только если оно
+    # разрешено в [inbox].enabled — иначе поведение остаётся прежним.
+    if (
+        tray_app is not None
+        and watcher is not None
+        and bool(getattr(inbox_cfg, "enabled", False))
+    ):
+        try:
+            watcher.start()
+        except Exception as exc:
+            LOGGER.exception("Не удалось запустить наблюдение за inbox: %s", exc)
+
+    app.attach_tray(tray_app, watcher)
+
     def log_resolution() -> None:
         """Записать в лог итоговые корни видеоархива (может опрашивать диски)."""
         try:
@@ -427,7 +501,14 @@ def run_gui(config: AppConfig, ui_queue: "queue.Queue[str]", xlsx_path: Optional
             LOGGER.exception("Не удалось определить корни видеоархива.")
             gui.log_startup_exception("startup: failed to resolve video_roots")
 
-    root.deiconify()  # ПОКАЗАТЬ главное окно
+    started_minimized = bool(
+        tray_app is not None and getattr(tray_cfg, "start_minimized", False)
+    )
+    if started_minimized:
+        LOGGER.info("tray: запуск свёрнутым в трей, окно не показывается.")
+        gui.log_startup("startup: main window stays hidden (start_minimized)")
+    else:
+        root.deiconify()  # ПОКАЗАТЬ главное окно
     root.after(100, log_resolution)
     gui.log_startup("startup: main window shown, entering mainloop")
     root.mainloop()  # единственный mainloop в программе

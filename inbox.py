@@ -285,6 +285,11 @@ class InboxWatcher:
         return self._settings
 
     @property
+    def azs_number(self) -> Optional[int]:
+        """Номер АЗС, за которой наблюдает watcher (для подсказки в трее)."""
+        return self._azs_number
+
+    @property
     def running(self) -> bool:
         """Запущен ли наблюдатель (потоки живы)."""
         if not self._started:
