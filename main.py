@@ -2,10 +2,19 @@
 
 Режимы запуска::
 
-    python main.py                 # обычный запуск GUI
+    python main.py                 # обычный запуск: трей + inbox + single instance
+    python main.py --no-tray       # отладка: окно сразу, без значка в трее
     python main.py --selftest      # самотестирование без копирования
     python main.py --selftest --xlsx "C:\\path\\to\\report.xlsx"
     python main.py --xlsx report.xlsx   # GUI сразу с загруженным файлом
+
+Обычный режим держит именованный мьютекс ``Global\\FuelVideo_SingleInstance``:
+второй запуск показывает ``MessageBoxW`` «FuelVideo уже запущена» и выходит
+с кодом 0 (никаких диалогов внутри GUI). Мьютекс живёт до конца процесса.
+
+Режимы ``--selftest`` и ``--no-tray`` мьютекс НЕ используют: отладку можно
+вести параллельно с рабочим экземпляром. В ``--no-tray`` окно показывается
+сразу, значок в трее не создаётся, но наблюдение за ``inbox`` работает.
 
 В режиме ``--selftest`` программа проверяет настройки, показывает найденные
 каталоги ``X:\\VIDEO`` и по каждой строке xlsx печатает список камер и
@@ -15,11 +24,12 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import logging
 import queue
 import sys
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import Callable, List, Optional, Sequence
 
 import drives
 import expiry
@@ -36,6 +46,111 @@ from xlsx_reader import RowData, XlsxError, read_rows
 
 LOGGER = logging.getLogger("main")
 
+#: Имя именованного мьютекса: один рабочий экземпляр на всю систему.
+SINGLE_INSTANCE_MUTEX_NAME = "Global\\FuelVideo_SingleInstance"
+#: Код ошибки Windows «объект с таким именем уже существует».
+ERROR_ALREADY_EXISTS = 183
+
+#: Флаги MessageBoxW.
+MB_ICONERROR = 0x00000010
+MB_ICONINFORMATION = 0x00000040
+MB_SETFOREGROUND = 0x00010000
+
+
+# --------------------------------------------------------------------------- #
+# Единственный экземпляр и системные сообщения
+# --------------------------------------------------------------------------- #
+def show_message_box(title: str, message: str, *, error: bool = False) -> bool:
+    """Показать системное окно сообщения ``MessageBoxW`` (без tkinter).
+
+    Используется до создания главного окна (второй экземпляр, ошибки старта).
+
+    :param title: заголовок окна
+    :param message: текст сообщения
+    :param error: ``True`` — иконка ошибки вместо информационной
+    :return: ``True``, если окно удалось показать средствами Windows
+    """
+    LOGGER.info("MessageBox: %s — %s", title, message.replace("\n", " | "))
+    print(f"{title}: {message}", file=sys.stderr)
+    if sys.platform != "win32":
+        return False
+    flags = MB_SETFOREGROUND | (MB_ICONERROR if error else MB_ICONINFORMATION)
+    try:
+        ctypes.windll.user32.MessageBoxW(None, message, title, flags)
+        return True
+    except Exception:  # pragma: no cover - сбой user32
+        LOGGER.exception("Не удалось показать MessageBoxW: %s", title)
+        return False
+
+
+class SingleInstanceLock:
+    """Именованный мьютекс Windows: защита от второго экземпляра.
+
+    Мьютекс создаётся с именем :data:`SINGLE_INSTANCE_MUTEX_NAME` и живёт до
+    выхода из программы. Если объект уже существует
+    (``GetLastError() == ERROR_ALREADY_EXISTS``), значит рабочий экземпляр
+    уже запущен.
+
+    На не-Windows системах и при любой ошибке WinAPI блокировка считается
+    успешной (программа работает как обычно, причина пишется в лог):
+    отказ в доступе не должен мешать запуску.
+    """
+
+    def __init__(self, name: str = SINGLE_INSTANCE_MUTEX_NAME) -> None:
+        self.name = name
+        self._handle: Optional[int] = None
+        self._error: int = 0
+
+    @property
+    def already_running(self) -> bool:
+        """Мьютекс уже существовал — работает другой экземпляр."""
+        return self._error == ERROR_ALREADY_EXISTS and self._handle is not None
+
+    def acquire(self) -> bool:
+        """Захватить мьютекс.
+
+        :return: ``True`` — это первый экземпляр (работаем);
+            ``False`` — уже запущен другой экземпляр
+        """
+        if sys.platform != "win32":
+            LOGGER.info(
+                "single instance: платформа %s — блокировка пропущена", sys.platform
+            )
+            return True
+        try:
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.CreateMutexW(None, False, self.name)
+            error = kernel32.GetLastError()
+        except Exception as exc:
+            LOGGER.exception("single instance: ошибка CreateMutexW: %s", exc)
+            return True
+        if not handle:
+            LOGGER.warning(
+                "single instance: CreateMutexW не вернул handle "
+                "(GetLastError=%s) — блокировка пропущена",
+                error,
+            )
+            return True
+        self._handle = handle
+        self._error = int(error)
+        if error == ERROR_ALREADY_EXISTS:
+            LOGGER.info("single instance: мьютекс %s уже существует", self.name)
+            return False
+        LOGGER.info("single instance: мьютекс %s создан", self.name)
+        return True
+
+    def release(self) -> None:
+        """Закрыть мьютекс (ОС сделала бы это и сама при выходе процесса)."""
+        handle = self._handle
+        self._handle = None
+        if not handle or sys.platform != "win32":
+            return
+        try:
+            ctypes.windll.kernel32.CloseHandle(handle)
+            LOGGER.info("single instance: мьютекс %s закрыт", self.name)
+        except Exception as exc:  # pragma: no cover - сбой WinAPI
+            LOGGER.warning("single instance: ошибка CloseHandle: %s", exc)
+
 
 # --------------------------------------------------------------------------- #
 # Разбор аргументов командной строки
@@ -50,6 +165,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--selftest",
         action="store_true",
         help="выполнить самотестирование (поиск файлов без копирования) и выйти",
+    )
+    parser.add_argument(
+        "--no-tray",
+        action="store_true",
+        help=(
+            "отладочный режим: окно сразу, без значка в трее и без блокировки "
+            "single instance (наблюдение за inbox при этом работает)"
+        ),
     )
     parser.add_argument(
         "--xlsx",
@@ -263,8 +386,14 @@ def run_selftest(config: AppConfig, xlsx_path: Optional[Path]) -> int:
 # Запуск GUI
 # --------------------------------------------------------------------------- #
 def show_error_dialog(title: str, message: str) -> None:
-    """Показать модальное окно ошибки (если доступен tkinter)."""
+    """Показать ошибку: ``MessageBoxW``, при недоступности — tkinter/консоль.
+
+    Все ошибки старта обязаны быть видны пользователю (не только в логе).
+    """
+    LOGGER.error("%s: %s", title, message)
     print(f"{title}: {message}", file=sys.stderr)
+    if show_message_box(title, message, error=True):
+        return
     try:
         import tkinter as tk
         from tkinter import messagebox
@@ -353,23 +482,79 @@ def resolve_azs_or_none(root: "tk.Misc", config: AppConfig) -> Optional[int]:
         return None
 
 
-def run_gui(config: AppConfig, ui_queue: "queue.Queue[str]", xlsx_path: Optional[Path]) -> int:
+def _post_to_gui(root: "tk.Misc", callback: Callable[..., None], *args: object) -> None:
+    """Вызвать GUI-колбэк в главном потоке (не падать после ``destroy``)."""
+    try:
+        root.after(0, callback, *args)
+    except Exception:  # окно уже уничтожено — колбэк больше не нужен
+        return
+
+
+def _shutdown_services(
+    watcher: Optional[object],
+    tray: Optional[object],
+    root: "tk.Misc",
+) -> None:
+    """Остановить watcher и трей, уничтожить окно (идемпотентно).
+
+    Вызывается из ``finally`` после ``mainloop()``: даже если окно закрыли
+    не через меню трея, фоновые сервисы не останутся висеть.
+    """
+    if watcher is not None:
+        try:
+            # Дождаться текущего файла; новый после stop() не начнётся.
+            watcher.stop(timeout=30.0)
+        except Exception as exc:
+            LOGGER.exception("Не удалось остановить наблюдение за inbox: %s", exc)
+    if tray is not None:
+        try:
+            tray.stop()
+        except Exception as exc:
+            LOGGER.exception("Не удалось остановить значок в трее: %s", exc)
+    try:
+        root.destroy()
+    except Exception:  # окно уже уничтожено
+        pass
+    LOGGER.info("Приложение завершено, фоновые сервисы остановлены.")
+
+
+def run_gui(
+    config: AppConfig,
+    ui_queue: "queue.Queue[str]",
+    xlsx_path: Optional[Path],
+    no_tray: bool = False,
+) -> int:
     """Запустить графический интерфейс.
 
     Порядок строго фиксирован:
 
-    1. создаётся ``root`` и сразу прячется;
+    1. ``root`` создаётся и сразу прячется (АЗС ещё не выбрана);
     2. выбирается АЗС (диалог / auto / номер из настроек);
-    3. к ``root`` применяется выбранная АЗС и собирается главное окно;
-    4. окно показывается и запускается единственный ``mainloop()``.
+    3. к ``root`` применяется АЗС и собирается главное окно;
+    4. создаётся :class:`inbox.InboxWatcher`, если ``[inbox].enabled=true``;
+    5. создаётся :class:`tray.TrayApp` (кроме режима ``--no-tray``);
+    6. окно показывается или прячется (``[tray].start_minimized``);
+    7. единственный ``mainloop()``;
+    8. после выхода — остановка watcher/трея и ``root.destroy()``.
 
     :param config: настройки
     :param ui_queue: очередь для строк лога
     :param xlsx_path: заранее выбранный файл xlsx (может быть ``None``)
+    :param no_tray: отладочный режим без значка в трее (окно сразу)
     """
     import tkinter as tk
 
     import gui  # импорт внутри функции: --selftest работает и без дисплея
+
+    tray_cfg = getattr(config, "tray", None)
+    inbox_cfg = getattr(config, "inbox", None)
+    # Трей нужен, если он включён настройками: иначе окно просто работает
+    # как раньше (закрытие = выход), даже если start_minimized=true.
+    want_tray = (not no_tray) and tray_cfg is not None and (
+        bool(getattr(tray_cfg, "start_minimized", False))
+        or bool(getattr(tray_cfg, "close_to_tray", False))
+    )
+    start_minimized = want_tray and bool(getattr(tray_cfg, "start_minimized", False))
 
     root = tk.Tk()
     root.withdraw()  # прячем ГЛАВНОЕ окно, пока выбираем АЗС
@@ -409,17 +594,19 @@ def run_gui(config: AppConfig, ui_queue: "queue.Queue[str]", xlsx_path: Optional
     if xlsx_path is not None:
         app.load_xlsx(xlsx_path)
 
-    # --- Фоновое наблюдение за inbox и значок в трее -------------------- #
+    # --- Фоновое наблюдение за inbox ------------------------------------ #
+    # Наблюдатель создаётся только при [inbox].enabled=true и работает и в
+    # обычном режиме, и в отладочном --no-tray (без значка в трее).
+    inbox_enabled = bool(getattr(inbox_cfg, "enabled", False))
     watcher = None
-    inbox_cfg = getattr(config, "inbox", None)
-    if inbox_cfg is not None:
+    if inbox_enabled:
         try:
             import inbox as inbox_module
 
             watcher = inbox_module.InboxWatcher(
                 config=config,
                 azs_number=azs_number,
-                on_status=lambda text: root.after(0, app.status_var.set, text),
+                on_status=lambda text: _post_to_gui(root, app.status_var.set, text),
             )
         except Exception as exc:
             LOGGER.exception("Не удалось создать наблюдатель за inbox: %s", exc)
@@ -441,18 +628,14 @@ def run_gui(config: AppConfig, ui_queue: "queue.Queue[str]", xlsx_path: Optional
             except Exception:
                 return False
 
-    tray_cfg = getattr(config, "tray", None)
     tray_app = None
-    if tray_cfg is not None and (
-        bool(getattr(tray_cfg, "start_minimized", False))
-        or bool(getattr(tray_cfg, "close_to_tray", False))
-    ):
+    if want_tray:
         try:
             import tray as tray_module
 
             tray_app = tray_module.TrayApp(
-                open_window=lambda: root.after(0, app.show_window),
-                quit_app=lambda: root.after(0, app.request_quit),
+                open_window=lambda: _post_to_gui(root, app.show_window),
+                quit_app=lambda: _post_to_gui(root, app.request_quit),
                 toggle_watch=toggle_watch,
                 watcher=watcher,
                 azs_number=azs_number,
@@ -461,21 +644,20 @@ def run_gui(config: AppConfig, ui_queue: "queue.Queue[str]", xlsx_path: Optional
         except Exception as exc:
             LOGGER.exception("Не удалось запустить значок в трее: %s", exc)
             tray_app = None
-            gui.show_error(
-                root,
+            show_message_box(
                 "Значок в трее",
                 "Не удалось запустить значок в трее.\n\n"
                 f"{exc}\n\n"
                 "Установите зависимости командой: pip install -r requirements.txt",
+                error=True,
             )
+    elif no_tray:
+        LOGGER.info("tray: режим --no-tray, значок в трее не создаётся.")
+        gui.log_startup("startup: tray disabled by --no-tray")
 
-    # Наблюдение включаем только в фоновом (трей) режиме и только если оно
-    # разрешено в [inbox].enabled — иначе поведение остаётся прежним.
-    if (
-        tray_app is not None
-        and watcher is not None
-        and bool(getattr(inbox_cfg, "enabled", False))
-    ):
+    # Наблюдение включаем, если оно разрешено в [inbox].enabled — независимо
+    # от наличия значка в трее (в --no-tray его тоже нужно отлаживать).
+    if watcher is not None and inbox_enabled:
         try:
             watcher.start()
         except Exception as exc:
@@ -501,17 +683,34 @@ def run_gui(config: AppConfig, ui_queue: "queue.Queue[str]", xlsx_path: Optional
             LOGGER.exception("Не удалось определить корни видеоархива.")
             gui.log_startup_exception("startup: failed to resolve video_roots")
 
-    started_minimized = bool(
-        tray_app is not None and getattr(tray_cfg, "start_minimized", False)
-    )
-    if started_minimized:
+    minimized = start_minimized and tray_app is not None
+    if start_minimized and tray_app is None:
+        # start_minimized=true, но значка нет — иначе окно было бы невидимым.
+        LOGGER.warning("tray: значок не создан, окно показывается принудительно.")
+        show_message_box(
+            "FuelVideo",
+            "Значок в трее не создан, поэтому окно будет показано сразу.\n"
+            "Проверьте установку зависимостей: pip install -r requirements.txt",
+            error=True,
+        )
+    if minimized:
+        root.withdraw()
         LOGGER.info("tray: запуск свёрнутым в трей, окно не показывается.")
         gui.log_startup("startup: main window stays hidden (start_minimized)")
     else:
         root.deiconify()  # ПОКАЗАТЬ главное окно
+        LOGGER.info(
+            "startup: окно показано при старте (no_tray=%s, tray=%s)",
+            no_tray,
+            tray_app is not None,
+        )
+        gui.log_startup("startup: main window shown at start")
     root.after(100, log_resolution)
-    gui.log_startup("startup: main window shown, entering mainloop")
-    root.mainloop()  # единственный mainloop в программе
+    gui.log_startup("startup: main window ready, entering mainloop")
+    try:
+        root.mainloop()  # единственный mainloop в программе
+    finally:
+        _shutdown_services(watcher, tray_app, root)
     return 0
 
 
@@ -527,34 +726,70 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ui_queue: "queue.Queue[str]" = queue.Queue()
     log_path = setup_logging(base_dir, ui_queue=None if args.selftest else ui_queue)
     LOGGER.info("Лог файла: %s", log_path)
+    LOGGER.info(
+        "Запуск: selftest=%s, no_tray=%s, xlsx=%s",
+        args.selftest,
+        args.no_tray,
+        args.xlsx,
+    )
+
+    # Single instance — только для обычного (рабочего) режима. Отладочные
+    # режимы --selftest и --no-tray запускаются параллельно без мьютекса.
+    normal_mode = not args.selftest and not args.no_tray
+    lock: Optional[SingleInstanceLock] = None
+    if normal_mode:
+        lock = SingleInstanceLock()
+        if not lock.acquire():
+            LOGGER.warning("Второй экземпляр программы: выход.")
+            show_message_box(
+                "FuelVideo",
+                "FuelVideo уже запущена.\n\n"
+                "Значок программы находится в области уведомлений (рядом с часами). "
+                "Если значка не видно — разверните «Скрытые иконки» на панели задач.",
+            )
+            lock.release()
+            return 0
 
     try:
-        config = load_config(base_dir)
-    except ConfigError as exc:
-        LOGGER.error("Ошибка настроек: %s", exc)
+        try:
+            config = load_config(base_dir)
+        except ConfigError as exc:
+            LOGGER.error("Ошибка настроек: %s", exc)
+            if args.selftest:
+                print(f"Ошибка настроек: {exc}", file=sys.stderr)
+            else:
+                show_error_dialog("Ошибка настроек", str(exc))
+            return 2
+
+        xlsx_path: Optional[Path] = None
+        if args.xlsx:
+            xlsx_path = Path(args.xlsx).expanduser()
+            if not xlsx_path.is_absolute():
+                xlsx_path = (Path.cwd() / xlsx_path).resolve()
+            if not xlsx_path.exists() and args.selftest:
+                print(f"Файл xlsx не найден: {xlsx_path}", file=sys.stderr)
+                return 1
+        elif args.selftest:
+            xlsx_path = find_default_xlsx(base_dir)
+            if xlsx_path is not None:
+                print(f"Автоматически найден файл xlsx: {xlsx_path}")
+
         if args.selftest:
-            print(f"Ошибка настроек: {exc}", file=sys.stderr)
-        else:
-            show_error_dialog("Ошибка настроек", str(exc))
-        return 2
+            return run_selftest(config, xlsx_path)
 
-    xlsx_path: Optional[Path] = None
-    if args.xlsx:
-        xlsx_path = Path(args.xlsx).expanduser()
-        if not xlsx_path.is_absolute():
-            xlsx_path = (Path.cwd() / xlsx_path).resolve()
-        if not xlsx_path.exists() and args.selftest:
-            print(f"Файл xlsx не найден: {xlsx_path}", file=sys.stderr)
-            return 1
-    elif args.selftest:
-        xlsx_path = find_default_xlsx(base_dir)
-        if xlsx_path is not None:
-            print(f"Автоматически найден файл xlsx: {xlsx_path}")
-
-    if args.selftest:
-        return run_selftest(config, xlsx_path)
-
-    return run_gui(config, ui_queue, xlsx_path)
+        return run_gui(config, ui_queue, xlsx_path, no_tray=args.no_tray)
+    except Exception as exc:
+        LOGGER.exception("Критическая ошибка при запуске: %s", exc)
+        if not args.selftest:
+            show_error_dialog(
+                "Ошибка запуска FuelVideo",
+                f"{exc}\n\nПодробности записаны в лог: {log_path}",
+            )
+        return 3
+    finally:
+        # Мьютекс держим до выхода из программы; здесь — для чистоты.
+        if lock is not None:
+            lock.release()
 
 
 if __name__ == "__main__":

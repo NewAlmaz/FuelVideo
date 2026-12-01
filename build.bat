@@ -44,6 +44,8 @@ call "venv\Scripts\pyinstaller.exe" --noconfirm --onefile --windowed --name Fuel
     --add-data "settings.ini;." ^
     --add-data "azs.ini;." ^
     --hidden-import openpyxl ^
+    --hidden-import pystray ^
+    --hidden-import PIL ^
     main.py
 if errorlevel 1 (
     echo ОШИБКА: сборка завершилась с ошибкой.

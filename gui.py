@@ -1729,11 +1729,15 @@ class ExporterApp(ttk.Frame):
         self._quit_application()
 
     def _quit_application(self) -> None:
-        """Остановить фоновые сервисы и закрыть окно."""
+        """Остановить фоновые сервисы и закрыть окно.
+
+        Наблюдатель за inbox сначала дожидается обработки текущего файла
+        и только потом останавливается (новый файл уже не начинается).
+        """
         watcher = self.watcher
         if watcher is not None:
             try:
-                watcher.stop(timeout=5.0)
+                watcher.stop(timeout=30.0)
             except Exception as exc:
                 LOGGER.exception("Не удалось остановить наблюдение за inbox: %s", exc)
         tray = self.tray
