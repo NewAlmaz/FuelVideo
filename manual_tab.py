@@ -16,30 +16,27 @@
 
 from __future__ import annotations
 
-import csv
 import logging
 import os
 import queue
 import threading
 import tkinter as tk
-from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import List, Optional, Tuple
 
-import drives
 from config import AppConfig, AzsConfig
 from copier import (
-    STATUS_ALREADY_EXISTS,
-    STATUS_COPIED,
     STATUS_ERROR,
-    STATUS_SIZE_MISMATCH,
     CopyRecord,
-    copy_found_files,
-    destination_for,
-    find_files_for_cameras,
     status_label,
+)
+from manual_runner import (
+    STATUS_WILL_COPY,
+    WILL_COPY_LABEL,
+    format_minutes,
+    run_manual,
 )
 from manual_xlsx import (
     DATETIME_FORMAT,
@@ -49,13 +46,13 @@ from manual_xlsx import (
     read_manual_xlsx,
     write_manual_xlsx,
 )
+from tasks_runner import RunSummary
 from ui_helpers import (
     attach_placeholder,
     get_value,
     on_datetime_key,
     refresh_placeholder,
 )
-from video_finder import FoundFile
 from xlsx_reader import XlsxError
 
 LOGGER = logging.getLogger(__name__)
@@ -69,13 +66,6 @@ DATETIME_HELP = (
     "Можно вводить только цифры: 202609171328 автоматически превратится "
     "в 2026-09-17 13:28. ТРК — через запятую (1,2); пусто = все ТРК из azs.ini."
 )
-
-#: Служебный статус «найдено, но не скопировано» (только для этой вкладки).
-STATUS_WILL_COPY = "will_copy"
-WILL_COPY_LABEL = "будет скопировано"
-
-#: Колонки CSV-отчёта ручного копирования.
-MANUAL_REPORT_COLUMNS = ["row_index", "kind", "camera", "src", "dst", "status", "error"]
 
 ROWS_COLUMNS = ("num", "azs", "start", "end", "trk", "status")
 ROWS_HEADINGS = {
@@ -114,13 +104,6 @@ RESULT_WIDTHS = {
     "dst": 330,
     "status": 200,
 }
-
-
-def format_minutes(value: float) -> str:
-    """Число минут без лишних нулей: ``5.0`` -> «5», ``7.50`` -> «7.5»."""
-    if float(value).is_integer():
-        return str(int(value))
-    return f"{value:.2f}".rstrip("0").rstrip(".")
 
 
 def clock_drift_text(value: float) -> str:
@@ -751,7 +734,6 @@ class ManualTab(ttk.Frame):
         azs = self.azs
         # Сдвиг часов берётся из settings.ini (редактируется на вкладке «Настройки»).
         drift = float(getattr(config.finder, "clock_drift_minutes", 0.0) or 0.0)
-        finder_cfg = replace(config.finder, clock_drift_minutes=drift)
 
         rows = list(self.manual_rows)
 
@@ -791,177 +773,29 @@ class ManualTab(ttk.Frame):
             self._set_busy(True)
             LOGGER.info("manual: set_busy done, starting worker thread")
 
-            def emit(kind: str, payload: object) -> None:
-                self._event_queue.put((kind, payload))
-
-            def run() -> Dict[str, object]:
-                LOGGER.info(
-                    "manual: run() entered, rows=%s, scan_only=%s",
-                    len(rows),
-                    scan_only,
-                )
-                video_roots = drives.resolve_video_roots(config, azs)
-                include_audio = config.general.include_audio
-                done_cells = 0
-                total_found = 0
-                total_copied = 0
-                total_already = 0
-                total_overwritten = 0
-                total_errors = 0
-                all_records: List[CopyRecord] = []
-
-                for position, row in enumerate(rows, start=1):
-                    if self._stop_event.is_set():
-                        for rest in range(position, len(rows) + 1):
-                            emit("row_status", (rest, "пропущено"))
-                        break
-
-                    if row.error:
-                        emit("row_status", (position, f"ошибка: {row.error}"))
-                        done_cells += max(1, len(resolved_trks(row)))
-                        emit("progress", (done_cells, total_cells))
-                        continue
-
-                    if row.azscode is not None and row.azscode != azs.number:
-                        emit("row_status", (position, "пропущено (другая АЗС)"))
-                        done_cells += max(1, len(resolved_trks(row)))
-                        emit("progress", (done_cells, total_cells))
-                        continue
-
-                    row_found = 0
-                    row_records: List[CopyRecord] = []
-
-                    for trk in resolved_trks(row):
-                        if self._stop_event.is_set():
-                            break
-                        cameras = azs.cameras_for_trk(trk)
-                        if not cameras:
-                            continue
-
-                        files: List[FoundFile] = list(
-                            find_files_for_cameras(
-                                azs=azs,
-                                cameras=cameras,
-                                start=row.start,
-                                end=row.end,
-                                finder_cfg=finder_cfg,
-                                video_roots=video_roots,
-                                include_audio=include_audio,
-                            )
-                        )
-                        row_found += len(files)
-                        total_found += len(files)
-
-                        if files and scan_only:
-                            for item in files:
-                                record = CopyRecord(
-                                    row_index=position,
-                                    azs=azs.number,
-                                    docdate=row.start,
-                                    trk=trk,
-                                    camera=item.camera,
-                                    kind=item.kind,
-                                    src=item.src,
-                                    dst=destination_for(
-                                        item.src, item.video_root, azs.output_root
-                                    ),
-                                    status=STATUS_WILL_COPY,
-                                )
-                                row_records.append(record)
-                                all_records.append(record)
-                                emit("record", (record, item.mtime_text))
-                        elif files:
-                            mtime_by_src = {
-                                str(item.src).lower(): item.mtime_text for item in files
-                            }
-
-                            def on_file(
-                                record: CopyRecord,
-                                mapping: Dict[str, str] = mtime_by_src,
-                            ) -> None:
-                                key = str(record.src).lower() if record.src else ""
-                                emit("record", (record, mapping.get(key, "—")))
-
-                            copied = copy_found_files(
-                                files=files,
-                                azs=azs,
-                                general_cfg=config.general,
-                                stop_event=self._stop_event,
-                                on_file=on_file,
-                                row_index=position,
-                                trk=trk,
-                                docdate=row.start,
-                            )
-                            row_records.extend(copied)
-                            all_records.extend(copied)
-
-                        done_cells += 1
-                        emit("progress", (done_cells, total_cells))
-
-                    if scan_only:
-                        status_text = (
-                            f"найдено {row_found}" if row_found else "пропущено"
-                        )
-                    else:
-                        copied_n = sum(
-                            1 for rec in row_records if rec.status == STATUS_COPIED
-                        )
-                        overwritten_n = sum(
-                            1
-                            for rec in row_records
-                            if rec.status == STATUS_SIZE_MISMATCH
-                        )
-                        already_n = sum(
-                            1
-                            for rec in row_records
-                            if rec.status == STATUS_ALREADY_EXISTS
-                        )
-                        errors_n = sum(
-                            1 for rec in row_records if rec.status == STATUS_ERROR
-                        )
-                        total_copied += copied_n
-                        total_overwritten += overwritten_n
-                        total_already += already_n
-                        total_errors += errors_n
-                        if errors_n:
-                            status_text = "ошибка"
-                        elif copied_n or overwritten_n or already_n:
-                            status_text = (
-                                f"скопировано {copied_n + overwritten_n + already_n}"
-                            )
-                        else:
-                            status_text = "пропущено"
-                    emit("row_status", (position, status_text))
-
-                report_path: Optional[Path] = None
-                if all_records:
-                    report_path = self._write_report(azs.output_root, all_records)
-
-                LOGGER.info(
-                    "manual: run() finished, found=%s, copied=%s, errors=%s",
-                    total_found,
-                    total_copied,
-                    total_errors,
-                )
-                return {
-                    "scan_only": scan_only,
-                    "rows": len(rows),
-                    "found": total_found,
-                    "copied": total_copied,
-                    "already": total_already,
-                    "overwritten": total_overwritten,
-                    "errors": total_errors,
-                    "report": report_path,
-                    "stopped": self._stop_event.is_set(),
-                }
-
             def worker() -> None:
                 LOGGER.info(
                     "manual: worker thread started, name=%s",
                     threading.current_thread().name,
                 )
                 try:
-                    self._event_queue.put(("done", run()))
+                    summary = run_manual(
+                        rows,
+                        config,
+                        azs.number,
+                        scan_only=scan_only,
+                        stop_event=self._stop_event,
+                        on_record=lambda record, mtime: self._event_queue.put(
+                            ("record", (record, mtime))
+                        ),
+                        on_row_status=lambda position, text: self._event_queue.put(
+                            ("row_status", (position, text))
+                        ),
+                        on_progress=lambda done, total: self._event_queue.put(
+                            ("progress", (done, total))
+                        ),
+                    )
+                    self._event_queue.put(("done", summary))
                 except Exception as exc:  # защита от падения фонового потока
                     LOGGER.exception(
                         "Ручное копирование: ошибка выполнения: %s", exc
@@ -996,40 +830,6 @@ class ManualTab(ttk.Frame):
             self.refresh_expiry_state()
         except Exception as exc:
             LOGGER.exception("manual: ошибка в _set_busy: %s", exc)
-
-    # ------------------------------------------------------------------ #
-    # Отчёт CSV
-    # ------------------------------------------------------------------ #
-    def _write_report(
-        self, output_root: Path, records: Sequence[CopyRecord]
-    ) -> Optional[Path]:
-        """Записать отчёт ``manual_YYYYMMDD_HHMMSS.csv`` в ``output_root``."""
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        path = Path(output_root) / f"manual_{stamp}.csv"
-        try:
-            Path(output_root).mkdir(parents=True, exist_ok=True)
-            with path.open("w", encoding="utf-8-sig", newline="") as handle:
-                writer = csv.writer(handle, delimiter=";")
-                writer.writerow(MANUAL_REPORT_COLUMNS)
-                for record in records:
-                    writer.writerow(
-                        [
-                            record.row_index,
-                            record.kind,
-                            record.camera,
-                            "" if record.src is None else str(record.src),
-                            "" if record.dst is None else str(record.dst),
-                            record.status,
-                            record.error,
-                        ]
-                    )
-        except OSError as exc:
-            LOGGER.error(
-                "Ручное копирование: не удалось записать отчёт %s: %s", path, exc
-            )
-            return None
-        LOGGER.info("Ручное копирование: отчёт %s", path)
-        return path
 
     # ------------------------------------------------------------------ #
     # Обработка сообщений фонового потока
@@ -1078,25 +878,25 @@ class ManualTab(ttk.Frame):
                     self.progress.configure(maximum=max(1, total), value=done)
                     self.status_var.set(f"Обработано {done} из {total}")
                 elif kind == "done":
-                    self._on_done(dict(payload))  # type: ignore[arg-type]
+                    self._on_done(payload)  # type: ignore[arg-type]
                 elif kind == "error":
                     self._on_error(str(payload))
         except queue.Empty:
             pass
         self.after(150, self._poll_events)
 
-    def _on_done(self, summary: Dict[str, object]) -> None:
+    def _on_done(self, summary: RunSummary) -> None:
         """Завершить обработку: показать итог и путь к отчёту."""
         self._set_busy(False)
 
-        scan_only = bool(summary.get("scan_only"))
-        found = summary.get("found", 0)
-        copied = summary.get("copied", 0)
-        already = summary.get("already", 0)
-        overwritten = summary.get("overwritten", 0)
-        errors = summary.get("errors", 0)
-        report = summary.get("report")
-        stopped = bool(summary.get("stopped"))
+        scan_only = summary.scan_only
+        found = summary.found
+        copied = summary.copied
+        already = summary.already_exists
+        overwritten = summary.size_mismatch_overwritten
+        errors = summary.errors
+        report = summary.report_csv_path
+        stopped = summary.stopped
 
         if scan_only:
             text = f"Поиск завершён: найдено файлов {found}"

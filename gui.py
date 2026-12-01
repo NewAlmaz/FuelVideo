@@ -38,13 +38,12 @@ from expiry import (
 )
 from license import BUILD_DATE, UNLOCK_PASSWORD_HASH
 from copier import (
-    JobRunner,
     RowResult,
     destination_for,
     status_label,
-    write_reports,
 )
 from manual_tab import ManualTab, clock_drift_text, format_minutes
+from tasks_runner import STATUS_ERROR as RUN_STATUS_ERROR, RunSummary, run_tasks
 from manual_xlsx import detect_xlsx_format
 from video_finder import FoundFile
 from xlsx_reader import RowData, XlsxError, read_rows
@@ -1166,6 +1165,9 @@ class ExporterApp(ttk.Frame):
         if not self.rows:
             messagebox.showwarning("Нет данных", "Сначала выберите файл xlsx.", parent=self)
             return
+        if getattr(self, "xlsx_path", None) is None:
+            messagebox.showwarning("Нет файла", "Файл xlsx не выбран.", parent=self)
+            return
 
         self._stop_event.clear()
         self.results = []
@@ -1176,27 +1178,20 @@ class ExporterApp(ttk.Frame):
         self.progress.configure(maximum=max(1, len(self.rows)), value=0)
         mode_text = "Сканирование" if scan_only else "Копирование"
         self.status_var.set(f"{mode_text}: 0 из {len(self.rows)}")
-        LOGGER.info(
-            "%s: АЗС %s, строк %s, output_root=%s, интервал %s",
-            mode_text,
-            self.azs.number,
-            len(self.rows),
-            self.azs.output_root,
-            self.config_data.general.interval_text,
-        )
 
         self._set_buttons_enabled(False)
         self.stop_button.configure(state="normal")
 
         config = self.config_data
         azs = self.azs
-        rows = list(self.rows)
-        runner = JobRunner(config, azs)
+        xlsx_path = self.xlsx_path
 
         def worker() -> None:
             try:
-                results = runner.run(
-                    rows,
+                summary = run_tasks(
+                    xlsx_path,
+                    config,
+                    azs.number,
                     scan_only=scan_only,
                     stop_event=self._stop_event,
                     on_row=lambda result: self._event_queue.put(("row", result)),
@@ -1204,7 +1199,12 @@ class ExporterApp(ttk.Frame):
                         ("progress", (done, total))
                     ),
                 )
-                self._event_queue.put(("done", results))
+                if summary.status == RUN_STATUS_ERROR:
+                    self._event_queue.put(
+                        ("error", summary.error_message or "Ошибка обработки")
+                    )
+                else:
+                    self._event_queue.put(("done", summary))
             except Exception as exc:  # защита от падения фонового потока
                 LOGGER.exception("Ошибка обработки: %s", exc)
                 self._event_queue.put(("error", str(exc)))
@@ -1406,7 +1406,7 @@ class ExporterApp(ttk.Frame):
                     self.progress.configure(maximum=max(1, total), value=done)
                     self.status_var.set(f"Обработано {done} из {total}")
                 elif kind == "done":
-                    self._on_job_done(list(payload))  # type: ignore[arg-type]
+                    self._on_job_done(payload)  # type: ignore[arg-type]
                 elif kind == "error":
                     self._on_job_error(str(payload))
         except queue.Empty:
@@ -1501,20 +1501,22 @@ class ExporterApp(ttk.Frame):
             tag = "ok"
         self.tree.item(item, values=self._row_values(result.row, result), tags=(tag,) if tag else ())
 
-    def _on_job_done(self, results: List[RowResult]) -> None:
-        """Завершить обработку: записать отчёты и показать итог."""
+    def _on_job_done(self, run_summary: RunSummary) -> None:
+        """Завершить обработку: показать итог по готовым отчётам."""
+        results = list(run_summary.results)
         self.results = results
         self._set_buttons_enabled(True)
         self.stop_button.configure(state="disabled")
 
-        records_path, summary_path = write_reports(self.azs.output_root, results)
+        records_path = run_summary.report_csv_path
+        summary_path = run_summary.summary_csv_path
         self._reports = (records_path, summary_path)
 
-        total_copied = sum(item.copied for item in results)
-        total_already = sum(item.already_exists for item in results)
-        total_overwritten = sum(item.overwritten for item in results)
-        total_not_found = sum(item.not_found for item in results)
-        errors = [item for item in results if item.status == "error"]
+        total_copied = run_summary.copied
+        total_already = run_summary.already_exists
+        total_overwritten = run_summary.size_mismatch_overwritten
+        total_not_found = run_summary.not_found
+        errors = [item for item in results if getattr(item, "status", "") == "error"]
 
         summary = (
             f"Строк обработано: {len(results)}\n"
