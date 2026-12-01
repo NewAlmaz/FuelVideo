@@ -24,20 +24,21 @@
 * :meth:`InboxWatcher.stop` дожидается текущего файла и не начинает новый;
 * модуль НЕ импортирует tkinter, поэтому пригоден для трей-режима без окна.
 
-Настройки берутся из секции ``[inbox]`` файла ``settings.ini``::
+Настройки берутся из секции ``[inbox]`` файла ``settings.ini`` и разбираются
+модулем :mod:`config` в :class:`config.InboxConfig` (``config.inbox``)::
 
     [inbox]
-    inbox_path=D:\\FuelVideo\\inbox
-    inbox_processed_dir=D:\\FuelVideo\\inbox\\processed
-    inbox_failed_dir=D:\\FuelVideo\\inbox\\failed
-    inbox_results_dir=D:\\FuelVideo\\inbox\\results
-    inbox_poll_sec=5
-    inbox_stable_sec=3
+    enabled=true
+    path=D:\\FuelVideo\\inbox
+    poll_sec=30
+    stable_sec=5
+    processed_dir=D:\\FuelVideo\\inbox\\processed
+    failed_dir=D:\\FuelVideo\\inbox\\failed
+    results_dir=D:\\FuelVideo\\inbox\\results
 
-Любой ключ можно не задавать — тогда используется значение по умолчанию
-(каталоги создаются внутри ``inbox_path``, опрос раз в 5 с, стабильность 3 с).
-Если в :class:`config.AppConfig` когда-нибудь появится готовый объект
-``inbox`` (dataclass с теми же именами полей), он имеет приоритет над ini.
+Основной путь — использовать готовый ``config.inbox``. Если его нет
+(например, модуль вызывают со «старой» конфигурацией), :class:`InboxSettings`
+читает секцию ``[inbox]`` напрямую и подставляет значения по умолчанию.
 """
 
 from __future__ import annotations
@@ -140,9 +141,24 @@ def _float_setting(text: str, default: float) -> float:
     return value
 
 
+def _bool_setting(text: str, default: bool) -> bool:
+    """Разобрать флаг true/false; пустое или непонятное значение — по умолчанию."""
+    text = (text or "").strip().lower()
+    if not text:
+        return default
+    if text in ("1", "true", "yes", "on", "да"):
+        return True
+    if text in ("0", "false", "no", "off", "нет"):
+        return False
+    LOGGER.warning(
+        "inbox: не удалось разобрать флаг «%s», использую %s", text, default
+    )
+    return default
+
+
 @dataclass(frozen=True)
 class InboxSettings:
-    """Параметры наблюдателя: каталоги и тайминги."""
+    """Параметры наблюдателя: каталоги, тайминги и флаг включения."""
 
     inbox_path: Path
     processed_dir: Path
@@ -150,12 +166,13 @@ class InboxSettings:
     results_dir: Path
     poll_sec: float = DEFAULT_POLL_SEC
     stable_sec: float = DEFAULT_STABLE_SEC
+    enabled: bool = True
 
     @classmethod
     def from_config(
         cls, config: AppConfig, settings_path: Optional[Path] = None
     ) -> "InboxSettings":
-        """Собрать настройки из ``[inbox]`` (или из ``config.inbox``, если есть)."""
+        """Собрать настройки из ``config.inbox`` (секция ``[inbox]`` settings.ini)."""
         base_dir = Path(getattr(config, "base_dir", Path.cwd()))
         inbox_obj = getattr(config, "inbox", None)
         section: Dict[str, str] = {}
@@ -165,26 +182,45 @@ class InboxSettings:
                 path = getattr(config, "settings_path", None)
             section = _read_inbox_section(path)
 
-        def raw(name: str) -> str:
+        def raw(*names: str) -> str:
+            """Первое непустое значение: поле ``config.inbox`` или ключ секции."""
             if inbox_obj is not None:
-                value = getattr(inbox_obj, name, None)
-                return "" if value is None else str(value).strip()
-            return (section.get(name) or "").strip()
+                for name in names:
+                    value = getattr(inbox_obj, name, None)
+                    if value is not None:
+                        return str(value).strip()
+                return ""
+            for name in names:
+                value = (section.get(name) or "").strip()
+                if value:
+                    return value
+            return ""
 
-        inbox_path = _resolve_path(base_dir, raw("inbox_path"), base_dir / "inbox")
+        inbox_path = _resolve_path(
+            base_dir, raw("path", "inbox_path"), base_dir / "inbox"
+        )
         return cls(
             inbox_path=inbox_path,
             processed_dir=_resolve_path(
-                base_dir, raw("inbox_processed_dir"), inbox_path / "processed"
+                base_dir,
+                raw("processed_dir", "inbox_processed_dir"),
+                inbox_path / "processed",
             ),
             failed_dir=_resolve_path(
-                base_dir, raw("inbox_failed_dir"), inbox_path / "failed"
+                base_dir,
+                raw("failed_dir", "inbox_failed_dir"),
+                inbox_path / "failed",
             ),
             results_dir=_resolve_path(
-                base_dir, raw("inbox_results_dir"), inbox_path / "results"
+                base_dir,
+                raw("results_dir", "inbox_results_dir"),
+                inbox_path / "results",
             ),
-            poll_sec=_float_setting(raw("inbox_poll_sec"), DEFAULT_POLL_SEC),
-            stable_sec=_float_setting(raw("inbox_stable_sec"), DEFAULT_STABLE_SEC),
+            poll_sec=_float_setting(raw("poll_sec", "inbox_poll_sec"), DEFAULT_POLL_SEC),
+            stable_sec=_float_setting(
+                raw("stable_sec", "inbox_stable_sec"), DEFAULT_STABLE_SEC
+            ),
+            enabled=_bool_setting(raw("enabled"), True),
         )
 
 
@@ -269,6 +305,12 @@ class InboxWatcher:
                 return True
             if self._stop_event.is_set():
                 self._log("inbox: запуск отменён — stop_event уже установлен")
+                return False
+            if not self._settings.enabled:
+                self._log(
+                    "inbox: наблюдатель не запущен — в settings.ini "
+                    "[inbox].enabled=false"
+                )
                 return False
             if self._azs_number is None:
                 self._log(

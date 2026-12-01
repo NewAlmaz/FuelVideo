@@ -99,18 +99,26 @@ clock_drift_minutes=0
 skip_dirs=META,PROTECTED,INDEX_DATA
 
 [inbox]
-; Каталог входящих xlsx: файлы обрабатываются по одному в фоне.
-; Относительные пути считаются от каталога с exe.
-inbox_path=inbox
-; Куда перемещать обработанные (ok/partial) и ошибочные файлы
-inbox_processed_dir=inbox\processed
-inbox_failed_dir=inbox\failed
-; Куда складывать отчёты и summary.txt (отдельный подкаталог на каждый файл)
-inbox_results_dir=inbox\results
-; Период опроса каталога, сек
-inbox_poll_sec=5
-; Файл считается готовым, если его размер не меняется столько секунд
-inbox_stable_sec=3
+; Фоновое слежение за каталогом входящих xlsx (по одному файлу за раз).
+; enabled=false — наблюдение выключено, файлы обрабатываются только вручную.
+enabled=true
+; Каталог входящих xlsx; относительный путь считается от каталога с exe.
+path=inbox
+; Период опроса каталога, сек (минимум 5).
+poll_sec=30
+; Файл считается готовым, если размер не меняется столько секунд (минимум 1).
+stable_sec=5
+; Куда перемещать обработанные (ok/partial) и ошибочные файлы.
+processed_dir=inbox\processed
+failed_dir=inbox\failed
+; Куда складывать отчёты и summary.txt (подкаталог на каждый файл).
+results_dir=inbox\results
+
+[tray]
+; Запускать приложение свёрнутым в трей.
+start_minimized=true
+; При закрытии окна сворачиваться в трей вместо выхода.
+close_to_tray=true
 """
 
 DEFAULT_AZS_INI = r"""; Секция = одна АЗС. Номера камер 01..99 через запятую.
@@ -189,6 +197,27 @@ class FinderConfig:
 
 
 @dataclass
+class InboxConfig:
+    """Секция ``[inbox]`` файла settings.ini — фоновый наблюдатель xlsx."""
+
+    enabled: bool
+    path: Path
+    poll_sec: float
+    stable_sec: float
+    processed_dir: Path
+    failed_dir: Path
+    results_dir: Path
+
+
+@dataclass
+class TrayConfig:
+    """Секция ``[tray]`` файла settings.ini — поведение окна и значка в трее."""
+
+    start_minimized: bool
+    close_to_tray: bool
+
+
+@dataclass
 class AzsConfig:
     """Секция ``[AZS_<номер>]`` файла azs.ini."""
 
@@ -217,6 +246,8 @@ class AppConfig:
     azs_path: Path
     general: GeneralConfig
     finder: FinderConfig
+    inbox: InboxConfig
+    tray: TrayConfig
     azs_list: List[AzsConfig] = field(default_factory=list)
 
     def get_azs(self, number: int) -> AzsConfig:
@@ -526,6 +557,88 @@ def _load_finder(parser: configparser.ConfigParser, source: str) -> FinderConfig
     )
 
 
+def _resolve_ini_path(base_dir: Path, value: str, where: str) -> Path:
+    """Абсолютный путь настройки: относительные считаются от каталога ini/exe."""
+    text = str(value).strip().strip('"')
+    if not text:
+        raise ConfigError(f"{where} не может быть пустым.")
+    path = Path(text)
+    if not path.is_absolute():
+        path = Path(base_dir) / path
+    return path.resolve()
+
+
+def _load_inbox(
+    parser: configparser.ConfigParser, source: str, base_dir: Path
+) -> InboxConfig:
+    """Разобрать и провалидировать секцию ``[inbox]``."""
+    if not parser.has_section("inbox"):
+        raise ConfigError(f"В файле {source} отсутствует секция [inbox].")
+
+    enabled = _get_bool(parser, "inbox", "enabled", source)
+    inbox_path = _resolve_ini_path(
+        base_dir,
+        _get(parser, "inbox", "path", source),
+        f"В файле {source} параметр [inbox].path",
+    )
+    poll_sec = _get_float(parser, "inbox", "poll_sec", source)
+    if poll_sec < 5:
+        raise ConfigError(
+            f"В файле {source} параметр [inbox].poll_sec должен быть не меньше "
+            f"5 секунд, получено: {poll_sec:g}."
+        )
+    stable_sec = _get_float(parser, "inbox", "stable_sec", source)
+    if stable_sec < 1:
+        raise ConfigError(
+            f"В файле {source} параметр [inbox].stable_sec должен быть не меньше "
+            f"1 секунды, получено: {stable_sec:g}."
+        )
+    processed_dir = _resolve_ini_path(
+        base_dir,
+        _get(parser, "inbox", "processed_dir", source),
+        f"В файле {source} параметр [inbox].processed_dir",
+    )
+    failed_dir = _resolve_ini_path(
+        base_dir,
+        _get(parser, "inbox", "failed_dir", source),
+        f"В файле {source} параметр [inbox].failed_dir",
+    )
+    results_dir = _resolve_ini_path(
+        base_dir,
+        _get(parser, "inbox", "results_dir", source),
+        f"В файле {source} параметр [inbox].results_dir",
+    )
+
+    LOGGER.info(
+        "inbox: enabled=%s, каталог %s, опрос %s с, стабильность %s с",
+        enabled,
+        inbox_path,
+        poll_sec,
+        stable_sec,
+    )
+    return InboxConfig(
+        enabled=enabled,
+        path=inbox_path,
+        poll_sec=poll_sec,
+        stable_sec=stable_sec,
+        processed_dir=processed_dir,
+        failed_dir=failed_dir,
+        results_dir=results_dir,
+    )
+
+
+def _load_tray(
+    parser: configparser.ConfigParser, source: str
+) -> TrayConfig:
+    """Разобрать и провалидировать секцию ``[tray]``."""
+    if not parser.has_section("tray"):
+        raise ConfigError(f"В файле {source} отсутствует секция [tray].")
+    return TrayConfig(
+        start_minimized=_get_bool(parser, "tray", "start_minimized", source),
+        close_to_tray=_get_bool(parser, "tray", "close_to_tray", source),
+    )
+
+
 def _load_azs_list(
     parser: configparser.ConfigParser, source: str, general: GeneralConfig
 ) -> List[AzsConfig]:
@@ -642,6 +755,8 @@ def load_config(base_dir: Optional[Path] = None, create_files: bool = True) -> A
 
     general = _load_general(settings_parser, settings_path.name)
     finder = _load_finder(settings_parser, settings_path.name)
+    inbox_cfg = _load_inbox(settings_parser, settings_path.name, base_dir)
+    tray_cfg = _load_tray(settings_parser, settings_path.name)
     azs_list = _load_azs_list(azs_parser, azs_path.name, general)
 
     config = AppConfig(
@@ -650,6 +765,8 @@ def load_config(base_dir: Optional[Path] = None, create_files: bool = True) -> A
         azs_path=azs_path,
         general=general,
         finder=finder,
+        inbox=inbox_cfg,
+        tray=tray_cfg,
         azs_list=azs_list,
     )
 
