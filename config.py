@@ -97,6 +97,20 @@ mtime_fix_sec=0
 clock_drift_minutes=0
 ; Служебные каталоги первого уровня, которые обходить нельзя
 skip_dirs=META,PROTECTED,INDEX_DATA
+
+[inbox]
+; Каталог входящих xlsx: файлы обрабатываются по одному в фоне.
+; Относительные пути считаются от каталога с exe.
+inbox_path=inbox
+; Куда перемещать обработанные (ok/partial) и ошибочные файлы
+inbox_processed_dir=inbox\processed
+inbox_failed_dir=inbox\failed
+; Куда складывать отчёты и summary.txt (отдельный подкаталог на каждый файл)
+inbox_results_dir=inbox\results
+; Период опроса каталога, сек
+inbox_poll_sec=5
+; Файл считается готовым, если его размер не меняется столько секунд
+inbox_stable_sec=3
 """
 
 DEFAULT_AZS_INI = r"""; Секция = одна АЗС. Номера камер 01..99 через запятую.
