@@ -67,6 +67,9 @@ class TrayApp:
         состояние нужно прочитать у ``watcher``
     :param watcher: :class:`inbox.InboxWatcher` — источник статуса
         «вкл/выкл» (может быть ``None``)
+    :param is_watching: необязательный callable без аргументов, возвращающий
+        фактическое состояние наблюдения (если удобнее не передавать весь
+        ``watcher``). Имеет приоритет над ``watcher``.
     :param on_log: колбэк для строк лога (для GUI/консоли)
     :param azs_number: номер АЗС для подсказки (если ``watcher`` не задан)
     """
@@ -77,6 +80,7 @@ class TrayApp:
         quit_app: Callable[[], None],
         toggle_watch: Optional[Callable[[], Optional[bool]]] = None,
         watcher: Optional[object] = None,
+        is_watching: Optional[Callable[[], bool]] = None,
         on_log: Optional[Callable[[str], None]] = None,
         azs_number: Optional[int] = None,
     ) -> None:
@@ -84,6 +88,7 @@ class TrayApp:
         self._quit_app = quit_app
         self._toggle_watch = toggle_watch
         self._watcher = watcher
+        self._is_watching_cb = is_watching
         self._on_log = on_log
         self._azs_number = None if azs_number is None else int(azs_number)
 
@@ -125,8 +130,14 @@ class TrayApp:
 
             menu = pystray.Menu(
                 pystray.MenuItem(WINDOW_MENU_TEXT, self._on_open, default=True),
+                # ``checked`` — callable: pystray пересчитывает птичку при каждом
+                # открытии меню по фактическому состоянию watcher'а (а не по
+                # settings.ini) и не требует update_menu() при переключении.
                 pystray.MenuItem(
-                    self._watch_label, self._on_toggle, enabled=self._watch_available
+                    self._watch_label,
+                    self._on_toggle,
+                    checked=self._checked_state,
+                    enabled=self._watch_available,
                 ),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem(QUIT_MENU_TEXT, self._on_quit),
@@ -158,8 +169,30 @@ class TrayApp:
             return
         self._log("tray: иконка остановлена")
 
+    def update_status(self) -> None:
+        """Обновить только подсказку (``icon.title``).
+
+        Безопасно вызывать из любого потока (в том числе из колбэка
+        ``InboxWatcher.on_stopped``): здесь намеренно НЕ вызывается
+        ``icon.update_menu()`` — на Windows это допустимо только из потока
+        pystray. Птичку меню пересчитает callable ``checked`` при следующем
+        открытии меню.
+        """
+        self._update_title()
+
     def refresh(self) -> None:
         """Обновить подсказку и меню (например, после смены статуса)."""
+        self._update_title()
+        icon = self._icon
+        if icon is None:
+            return
+        try:
+            icon.update_menu()
+        except Exception as exc:  # pragma: no cover
+            LOGGER.exception("tray: не удалось обновить меню: %s", exc)
+
+    def _update_title(self) -> None:
+        """Записать в подсказку фактическое состояние наблюдения."""
         icon = self._icon
         if icon is None:
             return
@@ -167,10 +200,6 @@ class TrayApp:
             icon.title = self._tooltip_text()
         except Exception as exc:  # pragma: no cover
             LOGGER.exception("tray: не удалось обновить подсказку: %s", exc)
-        try:
-            icon.update_menu()
-        except Exception as exc:  # pragma: no cover
-            LOGGER.exception("tray: не удалось обновить меню: %s", exc)
 
     def set_watching(self, enabled: bool) -> None:
         """Задать состояние наблюдения и обновить значок."""
@@ -180,18 +209,41 @@ class TrayApp:
     def set_watcher(self, watcher: Optional[object]) -> None:
         """Заменить наблюдатель за inbox (возобновление создаёт новый экземпляр)."""
         self._watcher = watcher
-        self._watching = bool(getattr(watcher, "running", False))
+        self._watching = self._is_watching()
         self.refresh()
 
     # ------------------------------------------------------------------ #
     # Состояние
     # ------------------------------------------------------------------ #
-    def _read_watching(self) -> bool:
-        """Текущее состояние наблюдения (у watcher — если он есть)."""
+    def _is_watching(self) -> bool:
+        """Фактическое состояние наблюдения (``True`` — watcher работает)."""
+        callback = self._is_watching_cb
+        if callback is not None:
+            try:
+                return bool(callback())
+            except Exception as exc:  # pragma: no cover - защита от чужого кода
+                LOGGER.exception("tray: ошибка is_watching callback: %s", exc)
+                return False
+
         watcher = self._watcher
         if watcher is not None:
-            return bool(getattr(watcher, "running", False))
+            is_running = getattr(watcher, "is_running", None)
+            if callable(is_running):
+                try:
+                    return bool(is_running())
+                except Exception as exc:  # pragma: no cover
+                    LOGGER.exception("tray: ошибка watcher.is_running: %s", exc)
+                    return False
+            try:
+                return bool(getattr(watcher, "running", False))
+            except Exception as exc:  # pragma: no cover
+                LOGGER.exception("tray: ошибка чтения watcher.running: %s", exc)
+                return False
         return self._watching
+
+    def _read_watching(self) -> bool:
+        """Текущее состояние наблюдения (совместимый синоним)."""
+        return self._is_watching()
 
     def _resolve_azs(self) -> Optional[int]:
         """Номер АЗС для подсказки."""
@@ -212,7 +264,19 @@ class TrayApp:
 
     def _watch_available(self, _item: object = None) -> bool:
         """Есть ли чем переключать наблюдение."""
-        return self._watcher is not None or self._toggle_watch is not None
+        return (
+            self._watcher is not None
+            or self._toggle_watch is not None
+            or self._is_watching_cb is not None
+        )
+
+    def _checked_state(self, _item: object = None) -> bool:
+        """Callable для ``pystray.MenuItem(checked=...)``.
+
+        pystray вызывает его при каждом открытии меню, поэтому птичка всегда
+        соответствует фактическому состоянию watcher'а.
+        """
+        return self._is_watching()
 
     def _watch_label(self, _item: object = None) -> str:
         """Динамический текст пункта меню."""
@@ -253,18 +317,22 @@ class TrayApp:
         """Переключить наблюдение: через колбэк или напрямую у watcher."""
         if self._toggle_watch is not None:
             result = self._toggle_watch()
+            # После start()/stop() подсказка должна отражать новое состояние.
+            self._update_title()
             if result is not None:
                 return bool(result)
-            return self._read_watching()
+            return self._is_watching()
 
         watcher = self._watcher
         if watcher is None:
-            return self._read_watching()
-        if bool(getattr(watcher, "running", False)):
+            return self._is_watching()
+        if self._is_watching():
             watcher.stop()
+            self._update_title()
         else:
             watcher.start()
-        return bool(getattr(watcher, "running", False))
+            self._update_title()
+        return self._is_watching()
 
     # ------------------------------------------------------------------ #
     # Иконка

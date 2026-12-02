@@ -56,7 +56,7 @@ MB_ICONERROR = 0x00000010
 MB_ICONINFORMATION = 0x00000040
 MB_SETFOREGROUND = 0x00010000
 
-BUILD_DATE = "2026-12-01 16:20"  # обновлять при сборке
+BUILD_DATE = "2026-12-02 11:13"  # обновлять при сборке
 LOGGER.info("main: сборка от %s", BUILD_DATE)
 
 # --------------------------------------------------------------------------- #
@@ -609,6 +609,22 @@ def run_gui(
     # Наблюдатель создаётся только при [inbox].enabled=true и работает и в
     # обычном режиме, и в отладочном --no-tray (без значка в трее).
     inbox_enabled = bool(getattr(inbox_cfg, "enabled", False))
+    # Значок создаётся ниже, но watcher может остановиться сам (expiry/ошибка)
+    # в любой момент — переменную объявляем заранее, чтобы колбэк её видел.
+    tray_app: Optional[object] = None
+
+    def watcher_stopped(reason: str) -> None:
+        """Watcher остановился сам — обновить подсказку в трее (только title)."""
+        LOGGER.info("inbox: наблюдение остановлено автоматически (%s)", reason)
+        target = tray_app
+        if target is None:
+            return
+        try:
+            # update_status не трогает меню (безопасно вне потока pystray);
+            # птичка пересчитается callable ``checked`` при открытии меню.
+            target.update_status()
+        except Exception as exc:  # pragma: no cover - защита от сбоев трея
+            LOGGER.exception("tray: не удалось обновить статус: %s", exc)
 
     def build_watcher() -> Optional[object]:
         """Создать новый наблюдатель за inbox (``None`` — выключен или ошибка)."""
@@ -621,6 +637,7 @@ def run_gui(
                 config=config,
                 azs_number=azs_number,
                 on_status=lambda text: _post_to_gui(root, app.status_var.set, text),
+                on_stopped=watcher_stopped,
             )
         except Exception as exc:
             LOGGER.exception("Не удалось создать наблюдатель за inbox: %s", exc)
@@ -658,7 +675,6 @@ def run_gui(
             except Exception:
                 return False
 
-    tray_app = None
     if want_tray:
         try:
             import tray as tray_module
@@ -692,6 +708,13 @@ def run_gui(
             watcher.start()
         except Exception as exc:
             LOGGER.exception("Не удалось запустить наблюдение за inbox: %s", exc)
+        if tray_app is not None:
+            # Значок создан раньше старта и показывал «выкл» — приводим
+            # подсказку к фактическому состоянию.
+            try:
+                tray_app.update_status()
+            except Exception as exc:  # pragma: no cover - защита от сбоев трея
+                LOGGER.exception("tray: не удалось обновить статус: %s", exc)
 
     app.attach_tray(tray_app, watcher)
 

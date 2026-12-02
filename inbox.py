@@ -285,6 +285,9 @@ class InboxWatcher:
         (по умолчанию :func:`manual_runner.run_manual_xlsx`)
     :param on_log: колбэк для строк лога (для GUI/консоли)
     :param on_status: колбэк для коротких сообщений о состоянии
+    :param on_stopped: колбэк ``(reason: str)`` — вызывается, когда watcher
+        останавливается САМ (истёк срок действия, непредвиденная ошибка в
+        потоке опроса). При ручном ``stop()`` НЕ вызывается.
     :param stop_event: внешний :class:`threading.Event` для остановки
     :param settings: готовые настройки (для тестов); по умолчанию из settings.ini
     """
@@ -297,6 +300,7 @@ class InboxWatcher:
         manual_runner: Optional[RunnerFactory] = None,
         on_log: Optional[Callable[[str], None]] = None,
         on_status: Optional[Callable[[str], None]] = None,
+        on_stopped: Optional[Callable[[str], None]] = None,
         stop_event: Optional[threading.Event] = None,
         settings: Optional[InboxSettings] = None,
     ) -> None:
@@ -308,6 +312,9 @@ class InboxWatcher:
         self._manual_runner: RunnerFactory = manual_runner or run_manual_xlsx
         self._on_log = on_log
         self._on_status = on_status
+        self._on_stopped = on_stopped
+        #: Защита от повторного вызова on_stopped (expiry + ошибка и т.п.).
+        self._stopped_notified = False
         self._stop_event = stop_event if stop_event is not None else threading.Event()
         self._settings = (
             settings if settings is not None else InboxSettings.from_config(config)
@@ -336,15 +343,27 @@ class InboxWatcher:
         """Номер АЗС, за которой наблюдает watcher (для подсказки в трее)."""
         return self._azs_number
 
-    @property
-    def running(self) -> bool:
-        """Запущен ли наблюдатель (потоки живы)."""
+    def is_running(self) -> bool:
+        """Работает ли наблюдение прямо сейчас.
+
+        ``True`` — только если остановка не запрошена (``_stop_event`` не
+        установлен) и поток опроса жив. Используется треем для птички в меню
+        и текста подсказки.
+        """
+        if self._stop_event.is_set():
+            return False
         if not self._started:
             return False
-        return any(
-            thread is not None and thread.is_alive()
-            for thread in (self._poller, self._worker)
-        )
+        poller = self._poller
+        if poller is None or not poller.is_alive():
+            return False
+        worker = self._worker
+        return worker is None or worker.is_alive()
+
+    @property
+    def running(self) -> bool:
+        """Запущен ли наблюдатель (совместимый синоним :meth:`is_running`)."""
+        return self.is_running()
 
     def start(self) -> bool:
         """Запустить фоновые потоки.
@@ -418,6 +437,7 @@ class InboxWatcher:
                 target=self._worker_loop, name="FuelVideoInboxWorker", daemon=True
             )
             self._started = True
+            self._stopped_notified = False
             self._poller.start()
             self._worker.start()
 
@@ -474,6 +494,20 @@ class InboxWatcher:
         except queue.Full:  # pragma: no cover - очередь не ограничена
             pass
 
+    def _notify_stopped(self, reason: str) -> None:
+        """Сообщить наружу, что watcher остановился сам (ровно один раз)."""
+        callback = self._on_stopped
+        if callback is None:
+            return
+        with self._lock:
+            if self._stopped_notified:
+                return
+            self._stopped_notified = True
+        try:
+            callback(reason)
+        except Exception:  # защита от ошибок чужого колбэка
+            LOGGER.exception("inbox: ошибка callback on_stopped")
+
     def __enter__(self) -> "InboxWatcher":
         self.start()
         return self
@@ -486,22 +520,30 @@ class InboxWatcher:
     # ------------------------------------------------------------------ #
     def _poll_loop(self) -> None:
         """Сканировать каталог раз в ``poll_sec`` секунд до остановки."""
-        while not self._stop_event.is_set():
-            # Срок действия проверяем каждый тик: если он истёк во время
-            # работы — наблюдение останавливается (текущий файл дорабатывается).
-            blocked = expiry_block_reason()
-            if blocked:
-                self._log(f"inbox: наблюдение остановлено — {blocked}")
-                self._emit_status("наблюдение остановлено: срок действия")
-                self._request_stop()
-                break
-            try:
-                self._scan_once()
-            except Exception as exc:  # защита от падения потока опроса
-                LOGGER.exception("inbox: ошибка сканирования каталога: %s", exc)
-            if self._stop_event.wait(self._settings.poll_sec):
-                break
-        LOGGER.info("inbox: поток опроса завершён")
+        try:
+            while not self._stop_event.is_set():
+                # Срок действия проверяем каждый тик: если он истёк во время
+                # работы — наблюдение останавливается (текущий файл дорабатывается).
+                blocked = expiry_block_reason()
+                if blocked:
+                    self._log(f"inbox: наблюдение остановлено — {blocked}")
+                    self._emit_status("наблюдение остановлено: срок действия")
+                    self._request_stop()
+                    self._notify_stopped(f"expiry: {blocked}")
+                    break
+                try:
+                    self._scan_once()
+                except Exception as exc:  # защита от падения потока опроса
+                    LOGGER.exception("inbox: ошибка сканирования каталога: %s", exc)
+                if self._stop_event.wait(self._settings.poll_sec):
+                    break
+        except Exception as exc:  # непредвиденный сбой самого потока опроса
+            LOGGER.exception("inbox: поток опроса остановлен из-за ошибки: %s", exc)
+            self._emit_status(f"наблюдение остановлено из-за ошибки: {exc}")
+            self._request_stop()
+            self._notify_stopped(f"error: {exc}")
+        finally:
+            LOGGER.info("inbox: поток опроса завершён")
 
     def _scan_once(self) -> None:
         """Один проход по каталогу: стабильные .xlsx попадают в очередь."""

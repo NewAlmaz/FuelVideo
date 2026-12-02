@@ -20,3 +20,5 @@ venv/
 
 # Inbox watcher directories (see inbox.py)
 inbox/
+
+diff.txt
